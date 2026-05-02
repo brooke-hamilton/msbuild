@@ -20,6 +20,7 @@ using InvalidProjectFileException = Microsoft.Build.Exceptions.InvalidProjectFil
 using ProjectCollection = Microsoft.Build.Evaluation.ProjectCollection;
 using Xunit;
 using Microsoft.Build.Framework;
+using Shouldly;
 
 #nullable disable
 
@@ -1983,5 +1984,50 @@ true, true, true)]
         {
             Helpers.VerifyAssertLineByLine(expected, actual, false);
         }
+
+#if NET
+        [UnixOnlyFact]
+        public void FullPath_RelativeUnderSymlinkedPwd_PreservesSymlink()
+        {
+            using var scope = new Microsoft.Build.UnitTests.Shared.SymlinkCwdScope();
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            ProjectRootElement pre = ProjectRootElement.Create();
+            pre.FullPath = Path.Combine("MyApp", "MyApp.csproj");
+
+            // Verify the full paths contain the symlink directory, not the real directory.
+            // Use exact comparison to avoid false positives from common path prefixes.
+            pre.FullPath.ShouldBe(Path.Combine(scope.LinkDir, "MyApp", "MyApp.csproj"));
+            pre.DirectoryPath.ShouldBe(Path.Combine(scope.LinkDir, "MyApp"));
+        }
+
+        [UnixOnlyFact]
+        public void FullPath_AbsoluteSymlinkPath_StillPreserved()
+        {
+            using var scope = new Microsoft.Build.UnitTests.Shared.SymlinkCwdScope();
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            // We're testing that ProjectRootElement doesn't require file existence during FullPath assignment.
+            // The path normalization should work regardless of whether the file exists on disk.
+            string absoluteUnderLink = Path.Combine(scope.LinkDir, "MyApp", "MyApp.csproj");
+            ProjectRootElement pre = ProjectRootElement.Create();
+            pre.FullPath = absoluteUnderLink;
+
+            // Absolute paths must be preserved as-is, including any symlinked prefix.
+            pre.FullPath.ShouldBe(absoluteUnderLink);
+            pre.DirectoryPath.ShouldBe(Path.Combine(scope.LinkDir, "MyApp"));
+        }
+
+        [UnixOnlyFact]
+        public void Ctor_DefaultDirectoryPath_UsesLogicalCwd()
+        {
+            using var scope = new Microsoft.Build.UnitTests.Shared.SymlinkCwdScope();
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            ProjectRootElement pre = ProjectRootElement.Create();
+
+            pre.DirectoryPath.ShouldBe(scope.LinkDir);
+        }
+#endif
     }
 }

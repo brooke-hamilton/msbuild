@@ -29,6 +29,9 @@ Change wave checks around features will be removed in the release that accompani
 
 ## Current Rotation of Change Waves
 
+### 18.8
+- [Preserve symlinked $PWD when resolving relative project paths on Unix](https://github.com/dotnet/msbuild/issues/13672) - Relative project paths under a symlinked working directory now retain their symlinked prefix instead of being silently resolved to the underlying real path, ensuring consistent `MSBuildProjectDirectory` and `TargetDir` values regardless of whether the project is invoked with an absolute or relative path.
+
 ### 18.7
 - [Fix ASP.NET WebSite projects to resolve netstandard2.0 dependencies](https://github.com/dotnet/msbuild/pull/13058) - Pass TargetFrameworkVersion to RAR task and copy netstandard.dll facade for .NET Framework 4.7.1+ web projects.
 

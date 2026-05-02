@@ -3116,6 +3116,16 @@ namespace Microsoft.Build.CommandLine
                 else
                 {
                     InitializationException.VerifyThrow(FileSystems.Default.FileExists(projectFile), "ProjectNotFoundError", projectFile);
+
+                    // If the user passed a relative path, root it against the logical CWD (gated by ChangeWave 18.8)
+                    // so that callers running under a symlinked working directory keep the symlinked prefix instead
+                    // of having it silently resolved through the underlying real path. Absolute paths are left untouched.
+                    // The file existence check above validated the unnormalized path, which is sufficient because
+                    // normalization preserves reachability (both paths refer to the same inode). (#13672)
+                    if (!Path.IsPathRooted(projectFile))
+                    {
+                        projectFile = FileUtilities.NormalizePathLogical(projectFile);
+                    }
                 }
             }
 

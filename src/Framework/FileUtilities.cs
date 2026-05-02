@@ -670,6 +670,197 @@ namespace Microsoft.Build.Framework
             return FixFilePath(fullPath);
         }
 
+        // Cache for the logical current directory. Access guarded by s_logicalCwdLock.
+        private static string? s_cachedRealCwd;
+        private static string? s_cachedLogicalCwd;
+        private static readonly object s_logicalCwdLock = new object();
+
+        /// <summary>
+        /// Returns the "logical" current working directory, which on Unix preserves any symlinks
+        /// in <c>$PWD</c> when <c>$PWD</c> resolves to the same directory as <see cref="NativeMethods.GetCurrentDirectory()"/>.
+        /// On Windows, or when the change wave gating this behavior is disabled, this is identical to
+        /// <see cref="NativeMethods.GetCurrentDirectory()"/>.
+        /// </summary>
+        /// <remarks>
+        /// POSIX <c>getcwd(2)</c> always resolves symlinks, but interactive shells track the user-visible
+        /// (logical) cwd in the <c>PWD</c> environment variable. Preferring <c>$PWD</c> when it agrees with
+        /// the kernel cwd allows MSBuild to produce identical paths regardless of whether a project is passed
+        /// as an absolute symlink path or a relative path under a symlinked working directory (issue #13672).
+        /// </remarks>
+        internal static string GetLogicalCurrentDirectory()
+        {
+            string realCwd = NativeMethods.GetCurrentDirectory();
+
+            if (NativeMethods.IsWindows
+                || !ChangeWaves.AreFeaturesEnabled(ChangeWaves.Wave18_8))
+            {
+                return realCwd;
+            }
+
+            lock (s_logicalCwdLock)
+            {
+                if (!string.Equals(s_cachedRealCwd, realCwd, StringComparison.Ordinal))
+                {
+                    s_cachedRealCwd = realCwd;
+                    s_cachedLogicalCwd = ComputeLogicalCwd(realCwd);
+                }
+
+                return s_cachedLogicalCwd ?? realCwd;
+            }
+        }
+
+        private static string ComputeLogicalCwd(string realCwd)
+        {
+            string? pwd = Environment.GetEnvironmentVariable("PWD");
+            if (string.IsNullOrEmpty(pwd) || !Path.IsPathRooted(pwd))
+            {
+                return realCwd;
+            }
+
+            string normalizedPwd;
+            try
+            {
+                // Normalize away any '.' or '..' segments in PWD without resolving symlinks.
+                normalizedPwd = Path.GetFullPath(pwd);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is System.Security.SecurityException || ex is NotSupportedException)
+            {
+                // PWD contains invalid path characters or we lack permissions. This is expected
+                // if PWD is corrupted or hostile, so fall back to the kernel cwd.
+                return realCwd;
+            }
+
+            // Resolve PWD through any symlinks and compare to the kernel-reported cwd.
+            // Path.GetFullPath does not follow symlinks, so we walk the components manually.
+            string? resolved = ResolveSymlinks(normalizedPwd);
+            if (resolved is null)
+            {
+                return realCwd;
+            }
+
+            // PWD must resolve (after symlink resolution) to the real cwd. Otherwise PWD is stale or hostile.
+            return string.Equals(resolved, realCwd, StringComparison.Ordinal) ? normalizedPwd : realCwd;
+        }
+
+        /// <summary>
+        /// Walks the components of <paramref name="path"/> from root to leaf, resolving any directory symlinks
+        /// along the way. Returns null if any component cannot be resolved (e.g., does not exist).
+        /// </summary>
+        private static string? ResolveSymlinks(string path)
+        {
+#if NET
+            try
+            {
+                // Fast path: if the full path resolves as a symlink, use its target directly.
+                // This handles the common case like `cd /tmp/link` where /tmp/link -> /tmp/real.
+                FileSystemInfo? leaf = Directory.ResolveLinkTarget(path, returnFinalTarget: true);
+                if (leaf is not null)
+                {
+                    return leaf.FullName;
+                }
+
+                // Path is not a symlink itself. Check if it exists as a real directory.
+                // If Path.GetFullPath already gave us the canonical form, return it.
+                if (Directory.Exists(path))
+                {
+                    return path;
+                }
+            }
+            catch
+            {
+                // ResolveLinkTarget or Directory.Exists can throw for various reasons
+                // (permissions, invalid path, etc). Fall through to component-wise resolution.
+            }
+
+            // Slower path: walk each component from root to leaf, resolving symlinks incrementally.
+            // This handles intermediate symlinks like /real/link/subdir where 'link' is a symlink.
+            string root = Path.GetPathRoot(path) ?? string.Empty;
+            if (root.Length == 0)
+            {
+                return null;
+            }
+
+            string current = root;
+            string remainder = path.Substring(root.Length);
+            if (string.IsNullOrEmpty(remainder))
+            {
+                return root;
+            }
+
+            string[] parts = remainder.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries);
+
+            foreach (string part in parts)
+            {
+                // Build path incrementally: /root -> /root/a -> /root/a/b
+                // so each ResolveLinkTarget operates on a resolved base.
+                string next = Path.Combine(current, part);
+                try
+                {
+                    FileSystemInfo? linkTarget = Directory.ResolveLinkTarget(next, returnFinalTarget: true);
+                    current = linkTarget?.FullName ?? next;
+                }
+                catch
+                {
+                    // Component doesn't exist or we lack permissions.
+                    return null;
+                }
+            }
+
+            return current;
+#else
+            // On .NET Framework, this method is only called on Windows where the PWD-based
+            // logical cwd logic doesn't apply (GetLogicalCurrentDirectory returns the kernel cwd).
+            // Returning the input is safe because the caller will use it only for comparison
+            // with the kernel cwd, and both will be identical on Windows.
+            return path;
+#endif
+        }
+
+        /// <summary>
+        /// Like <see cref="NormalizePath(string)"/>, but resolves relative paths against the logical
+        /// current directory (see <see cref="GetLogicalCurrentDirectory"/>) so that callers passing a
+        /// relative path under a symlinked working directory get the same logical path that callers
+        /// passing the absolute symlinked path would get. Absolute paths are passed through to
+        /// <see cref="NormalizePath(string)"/> unchanged.
+        /// </summary>
+        /// <remarks>
+        /// This method resolves '..' and '.' segments in the relative path against the logical CWD.
+        /// If the relative path navigates outside the logical CWD tree (e.g., '../../../outside'),
+        /// the result will reflect that navigation from the logical CWD's perspective.
+        /// </remarks>
+        internal static string NormalizePathLogical(string path)
+        {
+            ArgumentException.ThrowIfNullOrEmpty(path);
+
+            if (Path.IsPathRooted(path))
+            {
+                return NormalizePath(path);
+            }
+
+            string logicalCwd = GetLogicalCurrentDirectory();
+#if NET
+            return FixFilePath(Path.GetFullPath(path, logicalCwd));
+#else
+            // .NET Framework: Path.GetFullPath(path) implicitly uses the current directory,
+            // so we must explicitly combine with logicalCwd first. However, on .NET Framework,
+            // this code only runs on Windows where logicalCwd == kernel cwd, so the branch
+            // is effectively identical to calling GetFullPath(path) directly.
+            return FixFilePath(GetFullPath(Path.Combine(logicalCwd, path)));
+#endif
+        }
+
+        /// <summary>
+        /// Resets the cached logical current directory. For test use only.
+        /// </summary>
+        internal static void ResetLogicalCurrentDirectoryCacheForTests()
+        {
+            lock (s_logicalCwdLock)
+            {
+                s_cachedRealCwd = null;
+                s_cachedLogicalCwd = null;
+            }
+        }
+
         internal static string NormalizePath(string directory, string file)
         {
             return NormalizePath(Path.Combine(directory, file));

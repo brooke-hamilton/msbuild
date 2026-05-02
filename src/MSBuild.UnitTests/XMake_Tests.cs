@@ -1678,6 +1678,49 @@ namespace Microsoft.Build.UnitTests
             MSBuildApp.ProcessProjectSwitch(Array.Empty<string>(), extensionsToIgnore, projectHelper.GetFiles).ShouldBe(answer, StringCompareShould.IgnoreCase);
         }
 
+#if NET
+        [UnixOnlyFact]
+        public void ProcessProjectSwitch_RelativePath_PreservesSymlinkedPwd()
+        {
+            using var scope = new SymlinkCwdScope();
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            // Create a real project file under the real path. The relative parameter is resolved
+            // through the (symlinked) logical CWD, so the result must be rooted in scope.LinkDir.
+            File.WriteAllText(Path.Combine(scope.RealDir, "MyApp.csproj"), "<Project/>");
+
+            // Pass an empty GetFiles delegate because we're providing an explicit project file,
+            // bypassing the auto-discovery logic that searches for *.csproj/*.sln files.
+            string result = MSBuildApp.ProcessProjectSwitch(
+                ["MyApp.csproj"],
+                [],
+                (dir, pattern) => []);
+
+            result.ShouldBe(Path.Combine(scope.LinkDir, "MyApp.csproj"));
+        }
+
+        [UnixOnlyFact]
+        public void ProcessProjectSwitch_AbsoluteSymlinkPath_Unchanged()
+        {
+            using var scope = new SymlinkCwdScope();
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            File.WriteAllText(Path.Combine(scope.RealDir, "MyApp.csproj"), "<Project/>");
+            string absoluteUnderLink = Path.Combine(scope.LinkDir, "MyApp.csproj");
+
+            // Verify the file is accessible via the symlink path (sanity check for test setup).
+            File.Exists(absoluteUnderLink).ShouldBeTrue();
+
+            // Pass an empty GetFiles delegate (see comment in RelativePath test above).
+            string result = MSBuildApp.ProcessProjectSwitch(
+                [absoluteUnderLink],
+                [],
+                (dir, pattern) => []);
+
+            result.ShouldBe(absoluteUnderLink);
+        }
+#endif
+
         #region IgnoreProjectExtensionTests
 
         /// <summary>

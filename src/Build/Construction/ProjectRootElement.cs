@@ -176,7 +176,7 @@ namespace Microsoft.Build.Construction
 
             IsExplicitlyLoaded = isExplicitlyLoaded;
             ProjectRootElementCache = projectRootElementCache;
-            _directory = NativeMethodsShared.GetCurrentDirectory();
+            _directory = FileUtilities.GetLogicalCurrentDirectory();
             IncrementVersion();
 
             XmlDocumentWithLocation document = LoadDocument(xmlReader, preserveFormatting);
@@ -201,7 +201,7 @@ namespace Microsoft.Build.Construction
             ErrorUtilities.VerifyThrowArgumentNull(projectRootElementCache);
 
             ProjectRootElementCache = projectRootElementCache;
-            _directory = NativeMethodsShared.GetCurrentDirectory();
+            _directory = FileUtilities.GetLogicalCurrentDirectory();
             IncrementVersion();
 
             var document = new XmlDocumentWithLocation();
@@ -258,7 +258,7 @@ namespace Microsoft.Build.Construction
             ErrorUtilities.VerifyThrowArgumentNull(projectRootElementCache);
 
             ProjectRootElementCache = projectRootElementCache;
-            _directory = NativeMethodsShared.GetCurrentDirectory();
+            _directory = FileUtilities.GetLogicalCurrentDirectory();
             IncrementVersion();
 
             ProjectParser.Parse(document, this);
@@ -426,7 +426,10 @@ namespace Microsoft.Build.Construction
 
                 // We do not control the current directory at this point, but assume that if we were
                 // passed a relative path, the caller assumes we will prepend the current directory.
-                string newFullPath = FileUtilities.NormalizePath(value);
+                // Use the logical CWD (which preserves symlinked $PWD on Unix when gated by ChangeWave 18.8)
+                // so that relative paths under a symlinked working directory keep their symlinked prefix
+                // instead of being silently resolved to the underlying real path (#13672).
+                string newFullPath = FileUtilities.NormalizePathLogical(value);
 
                 if (String.Equals(oldFullPath, newFullPath, StringComparison.OrdinalIgnoreCase))
                 {

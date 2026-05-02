@@ -9,6 +9,7 @@ using System.Threading;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Shared;
 using Microsoft.Build.UnitTests;
+using Microsoft.Build.UnitTests.Shared;
 using Shouldly;
 using Xunit;
 
@@ -1104,5 +1105,127 @@ public class FileUtilities_Tests
     public void EnsureDoubleQuotesTest(string path, string expectedResult)
     {
         FileUtilities.EnsureDoubleQuotes(path).ShouldBe(expectedResult);
+    }
+
+    [WindowsOnlyFact]
+    public void LogicalCwd_ReturnsRealCwd_OnWindows()
+    {
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+        FileUtilities.GetLogicalCurrentDirectory().ShouldBe(Directory.GetCurrentDirectory());
+    }
+
+#if NET
+    [UnixOnlyFact]
+    public void LogicalCwd_PrefersPwd_WhenPwdResolvesToRealCwd()
+    {
+        using var scope = new SymlinkCwdScope();
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        FileUtilities.GetLogicalCurrentDirectory().ShouldBe(scope.LinkDir);
+    }
+
+    [UnixOnlyFact]
+    public void LogicalCwd_FallsBackWhenPwdStale()
+    {
+        using var scope = new SymlinkCwdScope();
+        Environment.SetEnvironmentVariable("PWD", "/this/path/does/not/exist/anywhere");
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        FileUtilities.GetLogicalCurrentDirectory().ShouldBe(scope.RealDir);
+    }
+
+    [UnixOnlyFact]
+    public void LogicalCwd_FallsBackWhenPwdRelative()
+    {
+        using var scope = new SymlinkCwdScope();
+        Environment.SetEnvironmentVariable("PWD", "foo");
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        FileUtilities.GetLogicalCurrentDirectory().ShouldBe(scope.RealDir);
+    }
+
+    [UnixOnlyFact]
+    public void LogicalCwd_FallsBackWhenPwdUnset()
+    {
+        using var scope = new SymlinkCwdScope();
+        Environment.SetEnvironmentVariable("PWD", null);
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        FileUtilities.GetLogicalCurrentDirectory().ShouldBe(scope.RealDir);
+    }
+
+    [UnixOnlyFact]
+    public void LogicalCwd_FallsBackWhenPwdMismatchesRealCwd()
+    {
+        using var scope = new SymlinkCwdScope();
+        // Create a second real directory and point PWD to that — it doesn't resolve to scope.RealDir.
+        string otherReal = Path.Combine(Path.GetTempPath(), "msb_other_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(otherReal);
+        try
+        {
+            Environment.SetEnvironmentVariable("PWD", otherReal);
+            FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+            FileUtilities.GetLogicalCurrentDirectory().ShouldBe(scope.RealDir);
+        }
+        finally
+        {
+            try { Directory.Delete(otherReal, recursive: true); } catch { }
+        }
+    }
+
+    [UnixOnlyFact]
+    public void NormalizePathLogical_PreservesAbsoluteSymlinkPath()
+    {
+        using var scope = new SymlinkCwdScope();
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        string absoluteUnderLink = Path.Combine(scope.LinkDir, "MyApp", "MyApp.csproj");
+
+        FileUtilities.NormalizePathLogical(absoluteUnderLink).ShouldBe(absoluteUnderLink);
+    }
+
+    [UnixOnlyFact]
+    public void NormalizePathLogical_RelativePath_UsesLogicalCwd()
+    {
+        using var scope = new SymlinkCwdScope();
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        // We're testing path normalization, not file existence. The normalized path
+        // should be rooted in the symlinked CWD regardless of whether it exists on disk.
+        string result = FileUtilities.NormalizePathLogical(Path.Combine("MyApp", "MyApp.csproj"));
+
+        result.ShouldBe(Path.Combine(scope.LinkDir, "MyApp", "MyApp.csproj"));
+    }
+
+    [UnixOnlyFact]
+    public void NormalizePathLogical_RelativePath_StillResolvesDotDot()
+    {
+        using var scope = new SymlinkCwdScope();
+        // Create a sub-directory under the real path so we can chdir into it.
+        string subReal = Path.Combine(scope.RealDir, "sub");
+        Directory.CreateDirectory(subReal);
+
+        string subLink = Path.Combine(scope.LinkDir, "sub");
+        Directory.SetCurrentDirectory(subReal);
+        Environment.SetEnvironmentVariable("PWD", subLink);
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        string result = FileUtilities.NormalizePathLogical(Path.Combine("..", "sibling", "x"));
+
+        result.ShouldBe(Path.Combine(scope.LinkDir, "sibling", "x"));
+    }
+#endif
+
+    [Fact]
+    public void NormalizePathLogical_NoSymlink_MatchesNormalizePath()
+    {
+        // A plain temp path round-trips through both helpers identically. This is the cross-platform
+        // (incl. Windows) sanity check that nothing changes for non-symlinked inputs.
+        FileUtilities.ResetLogicalCurrentDirectoryCacheForTests();
+
+        string input = Path.Combine(Path.GetTempPath(), "msb_plain_" + Guid.NewGuid().ToString("N"), "x.csproj");
+
+        FileUtilities.NormalizePathLogical(input).ShouldBe(FileUtilities.NormalizePath(input));
     }
 }
